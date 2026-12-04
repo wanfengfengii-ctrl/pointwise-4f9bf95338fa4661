@@ -17,7 +17,8 @@ from desk.history import dump_json, read_effective_head
 from desk.local_store import (check_configuration, desk_transaction, initialize_desk,
                               open_desk_store, read_form_secret)
 from desk.pages import (frame, read_page_cells, render_edit_result, render_handoff_page,
-                        render_material, render_preview, render_proof, render_wall_page, text)
+                        render_material, render_preview, render_proof, render_resample, render_round,
+                        render_wall_page, text)
 from handoff.intake import receive_piece
 from handoff.issue import declare_handoff, issue_handoff
 from handoff.materials import HandoffConflict, HandoffNotFound, decode_piece, encode_piece
@@ -27,6 +28,11 @@ from palette.swatches import load_swatches
 from proof.freeze import ProofIncomplete, freeze_wall
 from proof.readback import ProofNotFound, read_proof
 from proof.store import initialize_proof_store
+from proof.round_store import find_resample_for_round, read_round, rounds_for_proof
+from resample.rounds import (ResampleConflict, ResampleNotFound, RoundNotFound,
+                             open_round, read_resample, round_status, sign_resample, submit_mix)
+from resample.fields import mix_input, round_input
+from resample.store import initialize_resample_store, open_resample_store, resample_transaction
 from wall.cells import CellNotFound
 from wall.layout import WallNotFound, load_canvases, require_canvas
 from wall.outline import ordered_drawable_cells
@@ -42,6 +48,7 @@ class Workspace:
     swatches: dict
     paths: dict
     proof_path: Path
+    resample_path: Path
 
 
 def open_workspace(directory, sample=SAMPLE):
@@ -56,13 +63,15 @@ def open_workspace(directory, sample=SAMPLE):
     fingerprint = hashlib.sha256(dump_json(normalized).encode()).hexdigest()
     paths = {desk: directory / f'{desk}.sqlite3' for desk in DESKS}
     proof_path = directory / 'proofs.sqlite3'
-    for owner, path in {**paths, 'proof': proof_path}.items():
+    resample_path = directory / 'resamples.sqlite3'
+    for owner, path in {**paths, 'proof': proof_path, 'resample': resample_path}.items():
         check_configuration(path, owner, fingerprint)
     directory.mkdir(parents=True, exist_ok=True)
     for desk, path in paths.items():
         initialize_desk(path, desk, canvases, fingerprint)
     initialize_proof_store(proof_path, fingerprint)
-    return Workspace(canvases, swatches, paths, proof_path)
+    initialize_resample_store(resample_path, fingerprint)
+    return Workspace(canvases, swatches, paths, proof_path, resample_path)
 
 
 def _client_session(header, cookie_name):
@@ -98,9 +107,10 @@ def build_handler(workspace, desk):
             path = tuple(unquote(segment) for segment in segments)
             try:
                 route(path)
-            except (WallNotFound, CellNotFound, HandoffNotFound, ProofNotFound) as error:
+            except (WallNotFound, CellNotFound, HandoffNotFound, ProofNotFound,
+                    RoundNotFound, ResampleNotFound) as error:
                 self._error(404, str(error))
-            except (EditUnavailable, HandoffConflict) as error:
+            except (EditUnavailable, HandoffConflict, ResampleConflict) as error:
                 self._error(409, str(error))
             except ProofIncomplete as error:
                 self._error(409, str(error), review=error.review.as_dict())
@@ -168,6 +178,20 @@ def build_handler(workspace, desk):
         def _desk_db(self):
             return closing(open_desk_store(workspace.paths[desk]))
 
+        def _resample_db(self):
+            return open_resample_store(workspace.resample_path)
+
+        def _round_page(self, number):
+            with self._resample_db() as db:
+                located = read_round(db, number)
+            if located is None:
+                raise RoundNotFound('未知复样轮号')
+            _row_id, body = located
+            status = round_status(body, number, workspace.swatches)
+            secret = self._desk_secret()
+            self._reply(200, status, lambda: render_round(number, status, desk, self.session, secret,
+                                                          workspace.swatches))
+
         def _get(self, path):
             if path == ('',):
                 names = sorted(workspace.canvases)
@@ -179,9 +203,28 @@ def build_handler(workspace, desk):
                 self._handoff_page(path[1])
             elif len(path) == 2 and path[0] == 'proofs':
                 proof = read_proof(workspace.proof_path, path[1])
-                self._reply(200, proof.as_dict(), lambda: render_proof(proof))
+                self._reply(200, proof.as_dict(), lambda: self._render_proof(proof))
+            elif len(path) == 2 and path[0] == 'resample-rounds':
+                self._round_page(path[1])
+            elif len(path) == 2 and path[0] == 'resamples':
+                with self._resample_db() as db:
+                    signed = read_resample(db, path[1])
+                self._reply(200, signed, lambda: render_resample(signed))
             else:
                 self._error(404, '未知页面')
+
+        def _render_proof(self, proof):
+            with self._resample_db() as db:
+                records = []
+                for number in rounds_for_proof(db, proof.number):
+                    located = read_round(db, number)
+                    if located is not None:
+                        records.append((number, located[1]))
+            return render_proof(proof, records, workspace.swatches)
+
+        def _desk_secret(self):
+            with self._desk_db() as db, desk_transaction(db):
+                return read_form_secret(db)
 
         def _wall_page(self, canvas):
             with self._desk_db() as db, desk_transaction(db):
@@ -205,6 +248,15 @@ def build_handler(workspace, desk):
             if path == ('handoff-intake',):
                 self._intake(self._fields())
                 return
+            if path in (('resample-rounds',), ('resamples',)):
+                fields = self._fields()
+                if path == ('resample-rounds',):
+                    fields = round_input(fields)
+                self._post_resample(path, fields)
+                return
+            if len(path) == 3 and path[0] == 'resample-rounds' and path[2] == 'mixes':
+                self._post_mix(path[1], mix_input(self._fields()))
+                return
             if path not in (('preview',), ('edits',), ('handoffs',), ('proofs',)):
                 self._error(404, '未知页面')
                 return
@@ -212,7 +264,7 @@ def build_handler(workspace, desk):
             canvas = self._canvas(fields.get('wall'))
             if path == ('proofs',):
                 proof = freeze_wall(canvas, workspace.paths, workspace.proof_path)
-                self._reply(201, proof.as_dict(), lambda: render_proof(proof))
+                self._reply(201, proof.as_dict(), lambda: self._render_proof(proof))
             elif path == ('preview',):
                 self._preview(canvas, fields)
             elif path == ('edits',):
@@ -221,6 +273,29 @@ def build_handler(workspace, desk):
                 self._reply(201, edit.as_dict(), lambda: render_edit_result(edit))
             else:
                 self._issue(canvas, fields)
+
+        def _post_resample(self, path, fields):
+            if path == ('resamples',):
+                with self._resample_db() as db, resample_transaction(db, write=True):
+                    signed, created = sign_resample(db, fields.get('round'))
+                self._reply(201 if created else 200, signed, lambda: render_resample(signed))
+                return
+            with self._resample_db() as db, resample_transaction(db, write=True):
+                number, body = open_round(db, workspace.canvases, workspace.swatches,
+                                           workspace.proof_path, fields, accepting_desk=desk)
+            status = round_status(body, number, workspace.swatches)
+            self._reply(201, status, lambda: render_round(number, status, desk, self.session,
+                                                          self._desk_secret(), workspace.swatches))
+
+        def _post_mix(self, number, fields):
+            with self._resample_db() as db, resample_transaction(db, write=True):
+                receipt, created = submit_mix(db, desk, number, workspace.swatches, fields)
+                located = read_round(db, number)
+            number_label, body = located
+            status = round_status(body, number_label, workspace.swatches)
+            self._reply(201 if created else 200, receipt,
+                        lambda: render_round(number_label, status, desk, self.session,
+                                             self._desk_secret(), workspace.swatches))
 
         def _preview(self, canvas, fields):
             with self._desk_db() as db, desk_transaction(db):

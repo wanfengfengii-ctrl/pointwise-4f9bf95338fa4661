@@ -47,6 +47,10 @@ python3 -B -m desk.http_app --desk yi --data-dir '<临时目录>'
 | `GET /handoffs/{id}` | 从乙台查看待齐进度或接手进度、固定底稿和当前工作区。 |
 | `POST /proofs` | 提交 `wall`，成功返回 201 及 `number`、有序格稿和共享边结果。 |
 | `GET /proofs/{id}` | 读取原号固定校样。 |
+| `POST /resample-rounds` | 从定稿页开复样轮，提交 `proof`、`cups`、`stock`，见 RESAMPLE.md。 |
+| `GET /resample-rounds/{round}` | 读取复样轮的办理口径、共料余量、两杯许可与实调。 |
+| `POST /resample-rounds/{round}/mixes` | 本台提交一杯实调。 |
+| `POST /resamples`、`GET /resamples/{number}` | 两杯齐备后签出并原号领取复样。 |
 
 出件由现场人员转交，收件使用固定范围、材料类型、底稿出处与已有实收核验相容性。选格预览沿用同一外层并标为 `preview`。正式停办件标为 `cutoff`，未绘格的 `base` 为 `null`。配置固定甲台向乙台交班，同一格同时只属于一张选格单。
 

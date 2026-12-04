@@ -51,7 +51,29 @@ def demo():
                      "yi": {"cell": "B", "base": {"pale": 1}}},
             "stock": {"black": 1, "blue": 1, "pale": 3},
         }
-        print(json.dumps({"proof": readback, "round_input": inputs}, ensure_ascii=False, indent=2))
+        opened = checked(wall.source.request("/resample-rounds", data=inputs), 201).value
+        number = opened["round"]
+        rejected = wall.source.request(f"/resample-rounds/{number}/mixes", data={
+            "desk": "jia", "operation": "J1", "add": {"black": 1, "blue": 1}})
+        if rejected.status != 409:
+            raise AssertionError("甲的越界追加应被挡下")
+        held = checked(wall.source.request(f"/resample-rounds/{number}"), 200).value
+        if held["remaining"] != opened["remaining"]:
+            raise AssertionError("挡办不应耗用共料")
+        jia = checked(wall.source.request(f"/resample-rounds/{number}/mixes", data={
+            "desk": "jia", "operation": "J1", "add": {"pale": 2}}), 201).value
+        early = wall.source.request("/resamples", data={"round": number})
+        if early.status != 409:
+            raise AssertionError("只办一杯时不应出复样")
+        yi = checked(wall.target.request(f"/resample-rounds/{number}/mixes", data={
+            "desk": "yi", "operation": "Y1", "add": {"black": 1, "pale": 1}}), 201).value
+        signed = checked(wall.source.request("/resamples", data={"round": number}), 201).value
+        read = checked(wall.target.request(f"/resamples/{signed['number']}"), 200).value
+        if read != signed:
+            raise AssertionError("复样读回与原号不符")
+        print(json.dumps({"proof": readback, "round_input": inputs, "round": opened,
+                          "jia_mix": jia, "yi_mix": yi, "resample": read},
+                        ensure_ascii=False, indent=2))
 
 
 def main(argv=None):

@@ -175,11 +175,122 @@ def render_material(piece, raw):
     return frame(title, body + _wall_link(piece.scope.wall))
 
 
-def render_proof(proof):
+def _amount_recipe(parts):
+    return '、'.join(f'{text(name)}×{amount}' for name, amount in sorted(parts.items())) or '零'
+
+
+def _recipe_amount_fields(parts, swatches, prefix):
+    return ''.join(f'<label>{text(swatch)} <input type="number" min="0" step="1" '
+                   f'name="{text(prefix)}.{text(swatch)}" value="{parts.get(swatch, 0)}"></label>'
+                   for swatch in swatches)
+
+
+def _round_cup_panel(number, cup_desk, viewer, cup_status, swatches):
+    desk_label = '甲' if cup_desk == 'jia' else '乙'
+    body = (f'<h3>{desk_label}杯 · 墙格 {text(cup_status["cell"])}</h3>'
+            f'<p>出处 {_origin(cup_status["origin"])} · 目标 {_color(cup_status["target_rgb"])}</p>'
+            f'<p>杯底 {text(_amount_recipe(cup_status["base"]))}</p>')
+    actual = cup_status['actual']
+    if actual is not None:
+        body += (f'<p data-actual="{text(actual["operation"])}">已实投 {text(actual["operation"])}，'
+                 f'追加 {text(_amount_recipe(actual["add"]))} · {_color(actual["rgb"])}</p>')
+        return f'<section class="panel" data-cup="{text(cup_desk)}">{body}</section>'
+    allowed = cup_status['allowed']
+    listing = '、'.join('空追加' if not add else _amount_recipe(add) for add in allowed)
+    body += f'<p data-allowed="{len(allowed)}">本杯可办追加：{text(listing) or "无"}</p>'
+    if cup_desk == viewer and allowed:
+        body += ''.join(_mix_form(number, cup_desk, add, swatches, '空追加' if not add
+                                  else _amount_recipe(add)) for add in allowed)
+    return f'<section class="panel" data-cup="{text(cup_desk)}">{body}</section>'
+
+
+def _mix_form(number, cup_desk, add, swatches, label):
+    fields = ''.join(f'<input type="hidden" name="add.{text(swatch)}" value="{add.get(swatch, 0)}">'
+                     for swatch in swatches)
+    return (f'<form method="post" action="/resample-rounds/{text(number)}/mixes">'
+            f'<input type="hidden" name="desk" value="{text(cup_desk)}">'
+            f'<label>办理号 <input name="operation" required></label>{fields}'
+            f'<button>实投 {text(label)}</button></form>')
+
+
+def _compact(add):
+    return '、'.join(f'{name}×{amount}' for name, amount in sorted(add.items())) or '空'
+
+
+def render_round(number, status, desk, session, secret, swatches):
+    policy = '固定发定' if status['policy'] == 'fixed' else '首杯选配'
+    cup_status = status['cups'][desk]
+    remaining = '、'.join(f'{text(name)}×{amount}' for name, amount in sorted(status['remaining'].items())) or '无'
+    head = (f'<p data-round="{text(number)}">复样轮 {text(number)} · 定稿 {text(status["proof"])}</p>'
+            f'<p data-policy="{text(status["policy"])}">口径：{text(policy)}</p>'
+            f'<p data-remaining="{text(_compact(status["remaining"]))}">当前共料 {text(remaining)}</p>')
+    if status['policy'] == 'fixed' and status['issued']:
+        issued = '；'.join(f'{text(desk)} 杯 {text(_amount_recipe(add))}'
+                           for desk, add in status['issued'].items())
+        head += f'<p data-issued="1">已发定补料：{issued}</p>'
+    cups = ''.join(_round_cup_panel(number, other, desk, status['cups'][other], swatches)
+                   for other in ('jia', 'yi'))
+    if status['resample']:
+        signed = status['resample']
+        sign_block = f'<p data-signed="{text(signed)}">复样已签出 S{text(signed.removeprefix("S"))} · <a href="/resamples/{text(signed)}">原号领取</a></p>'
+    elif status['cups']['jia']['actual'] and status['cups']['yi']['actual']:
+        sign_block = (f'<form method="post" action="/resamples"><input type="hidden" name="round" '
+                      f'value="{text(number)}"><button>签出复样</button></form>')
+    else:
+        sign_block = '<p>两杯均实投后方可签出复样</p>'
+    return frame(f'复样轮 {number}', head + cups + f'<section class="panel"><h2>签出</h2>{sign_block}</section>')
+
+
+def render_resample(signed):
+    rows = ''.join(
+        f'<tr><th scope="row">{text(desk)}</th><td>{text(cup["cell"])}</td>'
+        f'<td>{_origin(cup["origin"])}</td>'
+        f'<td>{text(cup["actual"]["operation"])} · {text(_compact_plain(cup["actual"]["add"]))}</td>'
+        f'<td>{_color(cup["actual"]["rgb"])}</td>'
+        f'<td>{text(_compact_plain(cup["base"]))}</td></tr>'
+        for desk, cup in signed['cups'].items())
+    remaining = _compact_plain(signed['remaining'])
+    body = ('<table><thead><tr><th>桌</th><th>格</th><th>原定稿出处</th><th>实调</th><th>成色</th>'
+            '<th>杯底</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table>'
+            f'<p data-resample="{text(signed["number"])}">复样 {text(signed["number"])} · '
+            f'定稿 {text(signed["proof"])} · 轮 {text(signed["round"])}</p>'
+            f'<p>余料 {text(remaining)}</p>')
+    return frame(f'复样 {signed["number"]}', body)
+
+
+def _compact_plain(add):
+    return '、'.join(f'{name}×{amount}' for name, amount in sorted(add.items())) or '零追加'
+
+
+def render_proof(proof, records=(), swatches=()):
     cells = ''.join(f'<tr><th scope="row">{text(row["cell"])}</th><td>{_color(row["rgb"])}</td>'
                     f'<td>{_origin(row["origin"])}</td></tr>' for row in proof.cells)
     edges = ''.join(f'<li>{text("–".join(edge["cells"]))} · {edge["difference"]}</li>' for edge in proof.edges)
     body = ('<table><thead><tr><th>墙格</th><th>校样</th><th>出处</th></tr></thead>'
             f'<tbody>{cells}</tbody></table><h2>共享边通道和差</h2><ul>{edges}</ul>')
     body += f'<p><a href="/proofs/{text(proof.number)}">原号领取</a> · {_wall_link(proof.wall)}</p>'
+    if records:
+        links = ''.join(f'<li><a href="/resample-rounds/{text(number)}">{text(number)}</a> · '
+                        f'{text("固定发定" if body["policy"] == "fixed" else "首杯选配")}</li>'
+                        for number, body in records)
+        body += f'<h2>复样轮</h2><ul>{links}</ul>'
+    if swatches:
+        fields_for = ''.join(f'<option value="{text(row["cell"])}">{text(row["cell"])}</option>'
+                             for row in proof.cells)
+        base_inputs = ''.join(f'<input name="jia.base.{text(swatch)}" type="number" min="0" '
+                              f'value="0" aria-label="甲杯底{text(swatch)}">'
+                              for swatch in swatches)
+        yi_inputs = ''.join(f'<input name="yi.base.{text(swatch)}" type="number" min="0" '
+                            f'value="0" aria-label="乙杯底{text(swatch)}">'
+                            for swatch in swatches)
+        stock_inputs = ''.join(f'<input name="stock.{text(swatch)}" type="number" min="0" '
+                               f'value="0" aria-label="共料{text(swatch)}">'
+                               for swatch in swatches)
+        body += ('<h2>开复样轮</h2><form method="post" action="/resample-rounds">'
+                 f'<input type="hidden" name="proof" value="{text(proof.number)}">'
+                 f'<label>甲杯格 <select name="jia.cell">{fields_for}</select></label>'
+                 f'{base_inputs}'
+                 f'<label>乙杯格 <select name="yi.cell">{fields_for}</select></label>'
+                 f'{yi_inputs}{stock_inputs}<button>开轮</button></form>')
     return frame(f'整墙定稿 {proof.number}', body)
